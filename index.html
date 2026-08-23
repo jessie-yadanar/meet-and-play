@@ -249,7 +249,6 @@ async function connect(){
   const mod=await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js');
   const dbm=await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js');
   const am=await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js');
-  Object.assign(window.__fb,{...mod,...dbm,...am});
   app=mod.initializeApp(firebaseConfig);
   auth=am.getAuth(app);
   await am.signInAnonymously(auth);

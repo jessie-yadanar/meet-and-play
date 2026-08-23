@@ -682,7 +682,7 @@ GAMES.math={name:'Math Sprint',dur:0,icon:ICON.sigma,
  make(g){
   let score=0,q=null,lock=0,qn=0;
   function nq(){
-   qn++;const r=g.rng,ops=g.qn0<3?['+','-']:['+','-','×'];
+   qn++;const r=g.rng,ops=qn<4?['+','-']:['+','-','×'];
    const op=ops[(r()*ops.length)|0];let a,b,ans;
    if(op==='+'){a=1+(r()*qn*8)|0;b=1+(r()*qn*8)|0;ans=a+b}
    else if(op==='-'){a=5+(r()*qn*10)|0;b=1+(r()*a)|0;ans=a-b}
@@ -691,8 +691,7 @@ GAMES.math={name:'Math Sprint',dur:0,icon:ICON.sigma,
    const set=new Set([ans]);while(set.size<4)set.add(ans+(2-((r()*5)|0)));
    q.opts=[...set].sort(()=>r()-.5);
   }
-  g.qn0=0;nq();
-  g.up=dt=>{lock=Math.max(0,lock-dt)};
+  nq();  g.up=dt=>{lock=Math.max(0,lock-dt)};
   g.pointer=(type,x,y)=>{
    if(type!=='down'||lock>0||g.dead)return;
    const ty=GH*.62;
@@ -776,7 +775,7 @@ GAMES.mem={name:'Memory Match',dur:45,icon:ICON.card,
    if(type!=='down'||lockT>0||g.dead)return;
    cards.forEach((c,i)=>{
     const col=i%4,row=(i/4)|0;
-    const cx=GW*(.155+col*.23),cy=GH*.24+row*GH*.185;
+    const cx=GW*(.155+col*.24),cy=GH*.24+row*GH*.185;
     if(Math.abs(x-cx)<52&&Math.abs(y-cy)<66&&!c.up&&!c.done&&open.length<2){
      c.up=true;open.push(i);lockT=.15;
     }
@@ -786,7 +785,7 @@ GAMES.mem={name:'Memory Match',dur:45,icon:ICON.card,
    ctx.fillStyle='#EFF3FF';ctx.fillRect(0,0,GW,GH);
    cards.forEach((c,i)=>{
     const col=i%4,row=(i/4)|0;
-    const cx=GW*(.155+col*.23),cy=GH*.24+row*GH*.185;
+    const cx=GW*(.155+col*.24),cy=GH*.24+row*GH*.185;
     if(c.done)return;
     ctx.save();ctx.translate(cx,cy);
     if(c.up){ctx.fillStyle='#fff';rr(-48,-62,96,124,14);ctx.fill();ctx.strokeStyle='#e3d9f2';ctx.lineWidth=2;rr(-48,-62,96,124,14);ctx.stroke();SYM[c.s%SYM.length](['#ff6fa5','#f5a623','#5c6bc0','#3ec46d','#9b6bf3'][c.s%5])}
@@ -1034,8 +1033,8 @@ GAMES.pong={name:'Ping Pong',dur:0,icon:ICON.paddle,
    if(!g.host)return;
    ball.x+=ball.vx*dt;ball.y+=ball.vy*dt;
    if(ball.x<BALL){ball.x=BALL;ball.vx*=-1}if(ball.x>GW-BALL){ball.x=GW-BALL;ball.vx*=-1}
-   hitPad(GUEST_Y,foePy,-1);
-   hitPad(HOST_Y,py,1);
+   hitPad(foePy,foePy,-1);
+   hitPad(py,py,1);
    function hitPad(padY,padVal,dirOut){
     if(ball.vy*dirOut<0&&Math.abs(ball.y-padY)<PH/2+BALL&&Math.abs(ball.x-padVal)<PW/2+BALL){
      ball.vy=dirOut*Math.max(240,Math.abs(ball.vy)*1.06);
@@ -1051,12 +1050,12 @@ GAMES.pong={name:'Ping Pong',dur:0,icon:ICON.paddle,
    sendMove({t:'snap',x:ball.x,y:ball.y,vx:ball.vx,vy:ball.vy,sa,sb},'snap',50);
   };
   g.opp=o=>{
-   if(o.t==='py')foePy=o.v;
+   if(o.t==='py')foePy=GH-o.v;
    else if(o.t==='snap'){view.tx=o.x;view.ty=o.y;view.sa=o.sa;view.sb=o.sb;$('#scMe').textContent=sb=o.sb;$('#scFoe').textContent=sa=o.sa}
   };
   g.pointer=(type,x,y)=>{
    if(y!=null)py=clamp(y,30,GH-30);
-   if(!g.host)sendMove({t:'py',v:py},'py',50);
+   sendMove({t:'py',v:py},'py',50);
   };
   g.draw=()=>{
    ctx.fillStyle='#123a5c';ctx.fillRect(0,0,GW,GH);

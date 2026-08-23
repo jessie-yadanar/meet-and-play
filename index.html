@@ -301,7 +301,7 @@ function renderLobby(){
     if(d.status!=='paired')c.onclick=()=>sendInvite(u,d);
     g.appendChild(c);
   }
-  const lb=Object.entries(S.users).filter(([,d])=>d).sort((a,b)=>(b[1].score||0)-(a[1].score||0)).slice(0,10);
+  const lb=Object.entries(S.users).filter(([,d])=>d&&now-(d.updatedAt||0)<75000).sort((a,b)=>(b[1].score||0)-(a[1].score||0)).slice(0,10);
   $('#leader').innerHTML=`<h3>${CROWN.replace('class="crown"','')} Leaderboard</h3>`+(lb.map(([u,d],i)=>`<div class="lb-row"><span class="rk">${i+1}</span>${i===0?CROWN:''}<span style="max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(d.name)}${u===S.me.uid?' (you)':''}</span><span class="pts">${d.score||0}</span></div>`).join('')||'<div class="lb-row">No scores yet</div>');
 }
 function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]))}

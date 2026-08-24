@@ -367,20 +367,29 @@ function watchUserPair(){
   });
 }
 function attachPair(pid){
-  S.pairId=pid;S.leaving=false;
+  S.pairId=pid;S.leaving=false;S.pair=null;
   const {ref,onValue}=F();
   movesRef=ref(db,'pairs/'+pid+'/moves');
-  pairUnsub=onValue(ref(db,'pairs/'+pid),v=>{
-    const P=v.val();
-    if(!P){
+  // Listen per-field instead of on the whole pair node: a single onValue there
+  // re-fires (resending the whole moves log) on every move either player pushes,
+  // which restarted the game mid-play and choked the connection.
+  let gone=false;const unsubs=[];
+  const onField=k=>onValue(ref(db,'pairs/'+pid+'/'+k),s=>{
+    if(S.pairId!==pid||gone)return;
+    if(k==='a'&&!s.exists()){
+      gone=true;
       if(S.leaving)return;
       toast('Partner left');
       localLeave(true);
       if(!S.offline)F().remove(F().ref(db,'userPairs/'+S.me.uid)).catch(()=>{});
       return;
     }
-    S.pair=P;handlePhase(P);
+    S.pair=Object.assign({},S.pair,{[k]:s.val()});
+    const p=S.pair;
+    if(p.a&&p.b&&p.phase&&p.round&&p.gameId&&p.seed!=null)handlePhase(Object.assign({},p));
   });
+  ['a','b','phase','round','gameId','seed','winner','rm'].forEach(k=>unsubs.push(onField(k)));
+  pairUnsub=()=>unsubs.forEach(u=>u());
 }
 function handlePhase(P){
   if(P.phase==='spin'&&currentRound!==P.round){
@@ -526,11 +535,11 @@ function stopGameLoop(){
   if(movesUnsub){movesUnsub();movesUnsub=null}
   if(oppUnsub){oppUnsub();oppUnsub=null}
   if(gameCleanup){gameCleanup();gameCleanup=null}
-  G=null;gameStartedFor=null;
+  G=null;
 }
 function localLeave(silent){
   stopGameLoop();
-  currentRound=null;
+  currentRound=null;gameStartedFor=null;
   S.pair=null;
   const keep=S.pairId;S.pairId=null;
   if(pairUnsub){pairUnsub();pairUnsub=null}
@@ -620,7 +629,7 @@ GAMES.qd={name:'Quick Draw',dur:0,W:400,H:700,icon:ICON.bolt,
   const st={goAt:0,armed:false,goRecv:false,tapped:false,msg:'WAIT FOR GREEN...',green:false,rt:0};
   g.hostDelay=2000+g.rng()*3000;
   g.up=dt=>{
-   if(g.host&&!st.armed&&g.t>=g.hostDelay/1000){st.armed=true;st.goAt=performance.now();sendMove({t:'go'})}
+   if(g.host&&!st.armed&&g.t>=g.hostDelay/1000){st.armed=true;st.goRecv=true;st.goAt=performance.now();sendMove({t:'go'})}
    st.green=st.goRecv;
   };
   g.opp=o=>{if(o.t==='go'){st.goRecv=true;st.goAt=performance.now();st.msg='TAP NOW!'}};
@@ -628,7 +637,7 @@ GAMES.qd={name:'Quick Draw',dur:0,W:400,H:700,icon:ICON.bolt,
    if(type!=='down'||st.tapped||g.dead)return;
    if(!st.goRecv){st.tapped=true;st.msg='FALSE START!';g.lose();return}
    st.tapped=true;st.rt=performance.now()-st.goAt;
-   if(g.host){finishRT(st.rt,-1)}else sendMove({t:'rt',ms:st.rt});
+   sendMove({t:'rt',ms:st.rt});if(g.host)finishRT(st.rt,-1);
    st.msg=st.rt.toFixed(0)+' ms!';
   };
   function finishRT(ms,foeMs){

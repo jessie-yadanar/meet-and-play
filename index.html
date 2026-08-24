@@ -254,6 +254,13 @@ async function connect(){
   app=mod.initializeApp(firebaseConfig);
   auth=am.getAuth(app);
   await am.signInAnonymously(auth);
+  // DB rules only let a profile row be written by its own auth uid
+  // ($uid === auth.uid, else create-once). Local 'u_' ids would be denied on
+  // every update, so adopt the real auth uid as the profile key.
+  if(S.me&&auth.currentUser&&S.me.uid!==auth.currentUser.uid){
+    S.me.uid=auth.currentUser.uid;
+    saveProfile();
+  }
   db=true; // data goes through the REST/SSE shim below; only truthiness is checked
 }
 
@@ -375,7 +382,8 @@ const CROWN=`<svg class="crown" viewBox="0 0 20 14"><path d="M1 12 L2 4 L7 8 L10
 function renderLobby(){
   const now=Date.now();
   const list=Object.entries(S.users).filter(([u,d])=>d&&(!db||u!==S.me.uid)&&now-(d.updatedAt||0)<75000);
-  list.forEach(([u,d])=>{if(db&&!S.offline&&now-(d.updatedAt||0)>150000)dbRemove('/users/'+u).catch(()=>{})});
+  // stale rows are hidden by the 75s filter above; DB rules forbid deleting
+  // other users' rows, so no client-side janitor (clean up via console/worker if needed)
   const me=S.users[S.me.uid]||{score:S.me.score||0,status:'free',name:S.me.name,avatar:S.me.avatar};
   $('#meBar').innerHTML=`${avatarSVG(S.me.avatar,44)}<div><div class="nm">${esc(S.me.name)}</div><span class="badge ${me.status==='paired'?'paired':'free'}">${(me.status==='paired'?'PAIRED':'FREE')}</span></div><div class="sc">${me.score||0} pts</div>`;
   $('#chips').innerHTML=['all','free','paired'].map(f=>`<div class="chip ${S.filter===f?'on':''}" data-f="${f}">${f[0].toUpperCase()+f.slice(1)}</div>`).join('');

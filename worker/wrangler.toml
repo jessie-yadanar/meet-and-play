@@ -1,0 +1,9 @@
+name = "meet-and-play-relay"
+main = "src/index.js"
+compatibility_date = "2026-07-01"
+
+[vars]
+# Public DB URL, not a secret — it ships in index.html anyway.
+RTDB_BASE = "https://meet-and-play-5f924-default-rtdb.asia-southeast1.firebasedatabase.app"
+# Origins allowed to call the worker.
+ALLOWED_ORIGINS = "https://meet-and-play-three.vercel.app,http://localhost:8000,http://127.0.0.1:8000"

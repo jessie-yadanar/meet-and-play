@@ -1,3 +1,11 @@
 .claude/
 .vercel
 .DS_Store
+worker/.wrangler/
+
+# wrangler files
+.wrangler
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example

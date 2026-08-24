@@ -2,13 +2,14 @@
 
 Cute 2D multiplayer mini-games in ONE `index.html` file. Create a moonface avatar, see who's online, invite them, get dropped into 1 of 12 competitive mini-games. Win +10 pts, lose −10 (never below 0). Live leaderboard in the lobby.
 
-No backend code. The client talks directly to **Firebase Realtime DB** (free tier); static hosting on **Vercel** (free tier).
+No backend code of its own. Firebase Auth runs in the client; Realtime Database traffic is relayed through a small **Cloudflare Worker** (free tier) because some local ISPs block the RTDB domains (`*.firebasedatabase.app` / `*.firebaseio.com`) while Cloudflare and `*.googleapis.com` are reachable. The worker is a dumb relay: every request carries the end-user's own Firebase ID token, so the RTDB security rules stay the sole authority. Static hosting on **Vercel** (free tier).
 
 ## Files
 
 | File | Purpose |
 |---|---|
 | `index.html` | The entire app: profile builder, lobby, invites, 12 games, netcode |
+| `worker/` | Cloudflare Worker relaying RTDB REST + SSE (deploy with `npx wrangler deploy`) |
 | `README.md` | This guide |
 
 ## 1. One-time Firebase setup (~3 minutes)
@@ -37,7 +38,17 @@ No backend code. The client talks directly to **Firebase Realtime DB** (free tie
 
 These are pragmatic MVP rules (any signed-in anon user can relay pair/game data; scores can only be changed by the owning device). Harden later if needed.
 
-## 2. Deploy to Vercel (free)
+## 2. Deploy the relay worker (free Cloudflare account)
+
+```bash
+cd worker
+npx wrangler login   # one-time, opens a browser
+npx wrangler deploy
+```
+
+`wrangler deploy` prints the worker URL (like `https://meet-and-play-relay.<your-subdomain>.workers.dev`). Paste it into the `WORKER_URL` constant at the top of `index.html`'s script section, and add your deployed origin (e.g. `https://meet-and-play.vercel.app`) to `ALLOWED_ORIGINS` in `worker/wrangler.toml`, then `npx wrangler deploy` again.
+
+## 3. Deploy to Vercel (free)
 
 ```bash
 cd meet-and-play
@@ -46,7 +57,7 @@ npx vercel
 
 First run asks you to log in (free account) and answer 3 prompts — defaults are fine. It prints a URL like `https://meet-and-play.vercel.app`. Every future `npx vercel` re-deploys. (GitHub-connected deploys work too: push this folder to a repo and import it at vercel.com/new.)
 
-## 3. Test multiplayer locally / remotely
+## 4. Test multiplayer locally / remotely
 
 You never run a server yourself — test straight against the deployed URL:
 
@@ -75,6 +86,9 @@ All are one-finger touch playable, portrait-first, canvas-rendered, seeded so bo
 - **"Firebase setup needed" overlay** — config still has `PASTE_*` values, or press "Preview without Firebase" to browse the UI offline.
 - **Permission denied errors** — the Rules JSON from step 6 wasn't saved, or Anonymous auth isn't enabled.
 - **Lobby empty** — open the site in a second browser context; presence requires another live session.
-- **Latency** — the DB region matters; asia-southeast1 was chosen for South/Southeast Asia. Change region if your audience differs (recreate DB, update `databaseURL`).
+- **"nobody online" / stuck in preview mode** — if the worker is unreachable (wrong `WORKER_URL`, worker deleted, or its domain blocked), the app silently falls back to offline preview mode. Check the worker with `curl https://meet-and-play-relay.<subdomain>.workers.dev/` and redeploy if needed.
+- **Latency** — the DB region matters; asia-southeast1 was chosen for South/Southeast Asia. Change region if your audience differs (recreate DB, update `RTDB_BASE` in `worker/wrangler.toml` and `databaseURL` in `index.html`).
+
+Presence note: there is no `onDisconnect` over REST, so a player who closes their tab without leaving decays from the lobby within ~90 seconds (15 s heartbeat + 75 s freshness window). Mid-game, a crashed partner's win is claimed after their heartbeat goes stale (~25 s worst case).
 
 Free tier limits (Spark plan): 100 simultaneous connections, 10 GB/month transfer — plenty for an MVP. Scaling past that is a paid-plan upgrade, not a code change.

@@ -181,6 +181,9 @@ const firebaseConfig = {
   messagingSenderId: "665284265097",
   appId: "1:665284265097:web:2c726440852ed7fd73f258"
 };
+// Cloudflare Worker relaying RTDB REST+SSE (RTDB domains are blocked by some
+// local ISPs; workers.dev is reachable). Deployed from worker/ in this repo.
+const WORKER_URL='https://meet-and-play-relay.meet-and-play-relay.workers.dev';
 /* ==== end of CONFIG — everything below is app code ==== */
 
 const $=s=>document.querySelector(s);
@@ -243,48 +246,136 @@ const mySide=()=>S.pair&&S.pair.a===(S.me&&S.me.uid)?'a':'b';
 const oppUid=()=>!S.pair?null:(mySide()==='a'?S.pair.b:S.pair.a);
 function show(id){document.querySelectorAll('.screen').forEach(s=>s.classList.toggle('on',s.id===id))}
 
-let db=null,auth=null,app=null,movesRef=null,pairUnsub=null,userPairUnsub=null,invUnsub=null,resUnsub=null,oppUnsub=null,gameCleanup=null;
+let db=null,auth=null,app=null,pairUnsub=null,userPairUnsub=null,invUnsub=null,resUnsub=null,oppUnsub=null,gameCleanup=null;
 
 async function connect(){
   const mod=await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js');
-  const dbm=await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js');
   const am=await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js');
   app=mod.initializeApp(firebaseConfig);
   auth=am.getAuth(app);
   await am.signInAnonymously(auth);
-  db=dbm.getDatabase(app);
-  window.__dbm=dbm;
+  db=true; // data goes through the REST/SSE shim below; only truthiness is checked
 }
-const F=()=>window.__dbm;
 
-function presence(){
-  const {ref,onValue,onDisconnect,update}=F();
-  onValue(ref(db,'.info/connected'),snap=>{
-    if(snap.val()&&S.me){
-      const r=ref(db,'users/'+S.me.uid);
-      onDisconnect(r).remove();
-      update(r,{name:S.me.name,avatar:S.me.avatar,status:S.pairId?'paired':'free',score:S.me.score||0,updatedAt:Date.now()});
+// ==== REST/SSE data layer (Cloudflare Worker relay) ====
+// RTDB domains are blocked on some local ISPs, so all data flows through the
+// worker. Every request carries the user's own Firebase ID token, so the DB
+// security rules remain the sole authority.
+let idToken=null,tokenAt=0;
+async function tok(force){
+  if(!force&&idToken&&Date.now()-tokenAt<50*60*1000)return idToken;
+  idToken=await auth.currentUser.getIdToken(!!force);tokenAt=Date.now();return idToken;
+}
+async function api(method,path,body,retry=true){
+  const t=await tok();
+  const r=await fetch(`${WORKER_URL}${path}.json?auth=${encodeURIComponent(t)}`,{
+    method,body:body==null?undefined:JSON.stringify(body),
+    headers:body==null?{}:{'Content-Type':'application/json'},
+  });
+  if(r.status===401&&retry)return api(method,path,body,false); // expired token -> refresh once
+  if(!r.ok)throw new Error('db '+r.status);
+  const txt=await r.text();return txt?JSON.parse(txt):null;
+}
+const dbGet=p=>api('GET',p);
+const dbSet=(p,v)=>api('PUT',p,v);
+const dbUpdate=(p,v)=>api('PATCH',p,v); // null values delete fields, like the SDK
+const dbRemove=p=>api('DELETE',p);
+async function dbPush(p,v){ // server-ordered keys keep the moves log chronological
+  const t=await tok();
+  const r=await fetch(`${WORKER_URL}/rpc/push`,{method:'POST',body:JSON.stringify({auth:t,path:p,data:v}),headers:{'Content-Type':'application/json'}});
+  if(!r.ok)throw new Error('push '+r.status);
+  return (await r.json()).key;
+}
+async function rpc(name,body){
+  const t=await tok();
+  const r=await fetch(`${WORKER_URL}/rpc/${name}`,{method:'POST',body:JSON.stringify({auth:t,...body}),headers:{'Content-Type':'application/json'}});
+  if(!r.ok)throw new Error('rpc '+r.status);
+  return r.json();
+}
+
+// onValue semantics: onData(valueOrNull) on every change. One EventSource per
+// watched path (workers.dev is HTTP/2, so the 6-connection HTTP/1.1 cap does
+// not apply). Reconnects use jittered backoff with a force-refreshed token.
+function watch(path,onData){
+  let es=null,stopped=false,first=true,backoff=1000,timer=0,cache;
+  const setDeep=(rel,val)=>{
+    const parts=rel.split('/').filter(Boolean);
+    if(!parts.length){cache=val;return}
+    let o=cache;
+    for(let i=0;i<parts.length-1;i++){if(typeof o[parts[i]]!=='object'||o[parts[i]]===null)o[parts[i]]={};o=o[parts[i]]}
+    const last=parts[parts.length-1];
+    if(val===null)delete o[last];else o[last]=val;
+  };
+  const emit=()=>onData(cache===undefined?null:cache);
+  const reopen=forced=>{
+    if(stopped)return;
+    if(es){es.close();es=null}
+    first=true; // reconnect => next put is a full snapshot
+    clearTimeout(timer);
+    timer=setTimeout(open,forced?0:backoff+Math.random()*500);
+    backoff=Math.min(backoff*2,30000);
+  };
+  const open=async()=>{
+    if(stopped)return;
+    try{
+      const t=await tok();
+      if(stopped)return;
+      es=new EventSource(`${WORKER_URL}${path}.json?auth=${encodeURIComponent(t)}&sse=true`);
+      const onEv=e=>{
+        if(stopped)return;
+        let m;try{m=JSON.parse(e.data)}catch{return}
+        if(first){cache=m.path==='/'?m.data:undefined;first=false;emit();return}
+        if(cache==null)cache={};
+        setDeep(m.path,m.data);emit();
+      };
+      es.addEventListener('put',onEv);
+      es.addEventListener('patch',onEv);
+      es.addEventListener('auth_revoked',()=>{tok(true).then(()=>reopen(true)).catch(()=>reopen(true))});
+      es.onopen=()=>{backoff=1000};
+      es.onerror=()=>reopen(false);
+    }catch{reopen(false)}
+  };
+  open();
+  return()=>{stopped=true;clearTimeout(timer);if(es)es.close()};
+}
+
+// onChildAdded semantics: replays existing children once at attach (Quick Draw
+// depends on this — the host's {t:'go'} may land before the guest attaches),
+// then fires only for genuinely new keys, surviving reconnects without doubles.
+function watchChildren(path,onChild){
+  const seen=new Set();
+  return watch(path,v=>{
+    if(!v)return;
+    for(const k of Object.keys(v).sort()){
+      if(seen.has(k))continue;
+      seen.add(k);onChild({key:k,val:()=>v[k]});
     }
   });
-  setInterval(()=>{if(S.me&&db&&!S.offline)update(ref(db,'users/'+S.me.uid),{updatedAt:Date.now()}).catch(()=>{})},30000);
 }
-function setStatus(st){if(S.offline)return;F().update(F().ref(db,'users/'+S.me.uid),{status:st}).catch(()=>{})}
+
+function presence(){
+  const writeMe=()=>dbUpdate('/users/'+S.me.uid,{name:S.me.name,avatar:S.me.avatar,status:S.pairId?'paired':'free',score:S.me.score||0,updatedAt:Date.now()}).catch(()=>{});
+  writeMe();
+  // No onDisconnect over REST: a dead client's row decays via the lobby's 75s
+  // freshness window, so heartbeat faster and refresh instantly on tab focus.
+  setInterval(()=>{if(S.me&&!S.offline&&!document.hidden)writeMe()},15000);
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&S.me&&!S.offline)writeMe()});
+}
+function setStatus(st){if(S.offline)return;dbUpdate('/users/'+S.me.uid,{status:st}).catch(()=>{})}
 function watchUsers(){
-  const {ref,onValue}=F();
-  onValue(ref(db,'users'),v=>{S.users=v.val()||{};renderLobby()});
+  watch('/users',v=>{S.users=v||{};renderLobby()});
 }
 function applyScore(delta){
   if(S.offline){S.me.score=Math.max(0,(S.me.score||0)+delta);saveProfile();return}
-  const {ref,runTransaction}=F();
-  runTransaction(ref(db,'users/'+S.me.uid+'/score'),v=>Math.max(0,(v||0)+delta)).then(r=>{S.me.score=r.snapshot.val();saveProfile()});
+  rpc('score',{uid:S.me.uid,delta}).then(r=>{S.me.score=r.score;saveProfile()}).catch(()=>{});
 }
 function saveProfile(){localStorage.setItem('mp_profile',JSON.stringify({uid:S.me.uid,name:S.me.name,avatar:S.me.avatar,score:S.me.score||0}))}
 
 const CROWN=`<svg class="crown" viewBox="0 0 20 14"><path d="M1 12 L2 4 L7 8 L10 1 L13 8 L18 4 L19 12 Z" fill="#f5b301"/></svg>`;
 function renderLobby(){
-  const now=Date.now(),{ref,remove}=window.__dbm||{};
+  const now=Date.now();
   const list=Object.entries(S.users).filter(([u,d])=>d&&(!db||u!==S.me.uid)&&now-(d.updatedAt||0)<75000);
-  list.forEach(([u,d])=>{if(db&&remove&&now-(d.updatedAt||0)>150000)remove(ref(db,'users/'+u)).catch(()=>{})});
+  list.forEach(([u,d])=>{if(db&&!S.offline&&now-(d.updatedAt||0)>150000)dbRemove('/users/'+u).catch(()=>{})});
   const me=S.users[S.me.uid]||{score:S.me.score||0,status:'free',name:S.me.name,avatar:S.me.avatar};
   $('#meBar').innerHTML=`${avatarSVG(S.me.avatar,44)}<div><div class="nm">${esc(S.me.name)}</div><span class="badge ${me.status==='paired'?'paired':'free'}">${(me.status==='paired'?'PAIRED':'FREE')}</span></div><div class="sc">${me.score||0} pts</div>`;
   $('#chips').innerHTML=['all','free','paired'].map(f=>`<div class="chip ${S.filter===f?'on':''}" data-f="${f}">${f[0].toUpperCase()+f.slice(1)}</div>`).join('');
@@ -308,18 +399,16 @@ function esc(s){return String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','
 function sendInvite(to,d){
   if(S.offline){toast('Configure Firebase to invite players');return}
   if(S.pendingInvite||S.pairId)return;
-  const {ref,set,remove,onValue}=F();
   const ts=Date.now();
   S.pendingInvite={to,ts,live:true};
-  set(ref(db,'invites/'+to),{from:S.me.uid,name:S.me.name,avatar:S.me.avatar,ts}).catch(()=>{});
-  resUnsub=onValue(ref(db,'inviteResults/'+S.me.uid),v=>{
-    const r=v.val();
+  dbSet('/invites/'+to,{from:S.me.uid,name:S.me.name,avatar:S.me.avatar,ts}).catch(()=>{});
+  resUnsub=watch('/inviteResults/'+S.me.uid,r=>{
     if(r&&r.ts===ts&&r.s==='no'){toast(esc(d?d.name:'Player')+' declined');clearPending()}
   });
-  setTimeout(()=>{if(S.pendingInvite&&S.pendingInvite.ts===ts&&S.pendingInvite.live){remove(ref(db,'invites/'+to)).catch(()=>{});toast('Invite expired');clearPending()}},30000);
+  setTimeout(()=>{if(S.pendingInvite&&S.pendingInvite.ts===ts&&S.pendingInvite.live){dbRemove('/invites/'+to).catch(()=>{});toast('Invite expired');clearPending()}},30000);
   const m=showModal(`${avatarSVG(d.avatar,72)}<div class="big">Inviting ${esc(d.name)}...</div><div class="cnt" id="invCnt">30s</div><div class="mrow"><button class="btn small ghost" id="invCancel">Cancel</button></div>`);
   let left=30;const iv=setInterval(()=>{left--;const e=m.querySelector('#invCnt');if(e)e.textContent=left+'s';if(left<=0)clearInterval(iv)},1000);
-  m.querySelector('#invCancel').onclick=()=>{clearInterval(iv);remove(ref(db,'invites/'+to)).catch(()=>{});clearPending()};
+  m.querySelector('#invCancel').onclick=()=>{clearInterval(iv);dbRemove('/invites/'+to).catch(()=>{});clearPending()};
 }
 function clearPending(){
   if(resUnsub){resUnsub();resUnsub=null}
@@ -328,27 +417,24 @@ function clearPending(){
   S.pendingInvite=null;
 }
 function watchIncoming(){
-  const {ref,onValue,remove,set}=F();
-  invUnsub=onValue(ref(db,'invites/'+S.me.uid),v=>{
-    const inv=v.val();
+  invUnsub=watch('/invites/'+S.me.uid,inv=>{
     if(inv&&inv.ts>(S.incomingTs||0)){
       S.incomingTs=inv.ts;
-      if(S.pairId){remove(ref(db,'invites/'+S.me.uid));return}
+      if(S.pairId){dbRemove('/invites/'+S.me.uid).catch(()=>{});return}
       const left=Math.max(3,30-Math.floor((Date.now()-inv.ts)/1000));
       const m=showModal(`${avatarSVG(inv.avatar||{fc:0,hc:0,e:0,n:0,m:0,h:0},72)}<div class="big">${esc(inv.name)} invites you!</div><div class="subtle">Play a random mini-game together</div><div class="cnt" id="incCnt">${left}s</div><div class="mrow"><button class="btn small" id="accBtn">Accept</button><button class="btn small ghost" id="decBtn">Decline</button></div>`);
       let l=left;const iv=setInterval(()=>{l--;const e=m.querySelector('#incCnt');if(e)e.textContent=l+'s';if(l<=0){clearInterval(iv);m.remove()}},1000);
-      m.querySelector('#decBtn').onclick=()=>{clearInterval(iv);m.remove();set(ref(db,'inviteResults/'+inv.from),{s:'no',ts:inv.ts});remove(ref(db,'invites/'+S.me.uid))};
+      m.querySelector('#decBtn').onclick=()=>{clearInterval(iv);m.remove();dbSet('/inviteResults/'+inv.from,{s:'no',ts:inv.ts}).catch(()=>{});dbRemove('/invites/'+S.me.uid).catch(()=>{})};
       m.querySelector('#accBtn').onclick=async()=>{
         clearInterval(iv);m.remove();
         try{
-          const pid=F().push(F().ref(db,'pairs')).key;
-          await set(ref(db,'pairs/'+pid),{a:inv.from,b:S.me.uid,gameId:randGame(),seed:(Math.random()*1e9)|0,phase:'spin',winner:null,rm:null,round:Date.now(),ca:false,cb:false});
+          const pid=await dbPush('/pairs',{a:inv.from,b:S.me.uid,gameId:randGame(),seed:(Math.random()*1e9)|0,phase:'spin',winner:null,rm:null,round:Date.now(),ca:false,cb:false});
           setStatus('paired');
-          await set(ref(db,'userPairs/'+inv.from),pid);
-          await set(ref(db,'userPairs/'+S.me.uid),pid);
-          if(S.pendingInvite){F().remove(ref(db,'invites/'+S.pendingInvite.to)).catch(()=>{});clearPending()}
-          await set(ref(db,'inviteResults/'+inv.from),{s:'ok',ts:inv.ts});
-          remove(ref(db,'invites/'+S.me.uid));
+          await dbSet('/userPairs/'+inv.from,pid);
+          await dbSet('/userPairs/'+S.me.uid,pid);
+          if(S.pendingInvite){dbRemove('/invites/'+S.pendingInvite.to).catch(()=>{});clearPending()}
+          await dbSet('/inviteResults/'+inv.from,{s:'ok',ts:inv.ts});
+          dbRemove('/invites/'+S.me.uid).catch(()=>{});
         }catch(e){toast('Could not pair: '+e.message)}
       };
     }else if(!inv){
@@ -359,44 +445,39 @@ function watchIncoming(){
 function randGame(){const ids=Object.keys(GAMES);return ids[(Math.random()*ids.length)|0]}
 
 function watchUserPair(){
-  const {ref,onValue,remove}=F();
-  userPairUnsub=onValue(ref(db,'userPairs/'+S.me.uid),v=>{
-    const pid=v.val();
+  userPairUnsub=watch('/userPairs/'+S.me.uid,pid=>{
     if(pid&&!S.pairId)attachPair(pid);
     else if(!pid&&S.pairId)localLeave(true);
   });
 }
 function attachPair(pid){
   S.pairId=pid;S.leaving=false;S.pair=null;
-  const {ref,onValue}=F();
-  movesRef=ref(db,'pairs/'+pid+'/moves');
-  // Listen per-field instead of on the whole pair node: a single onValue there
-  // re-fires (resending the whole moves log) on every move either player pushes,
-  // which restarted the game mid-play and choked the connection.
-  let gone=false;const unsubs=[];
-  const onField=k=>onValue(ref(db,'pairs/'+pid+'/'+k),s=>{
+  // One stream on the whole pair node; the shim's incremental mirror shows us
+  // exactly the field-level evolution the old per-field listeners produced,
+  // while move pushes only arrive as tiny /moves/<key> patches. handlePhase is
+  // per-round guarded (currentRound/gameStartedFor), so re-fires are no-ops.
+  let gone=false;
+  pairUnsub=watch('/pairs/'+pid,full=>{
     if(S.pairId!==pid||gone)return;
-    if(k==='a'&&!s.exists()){
+    if(full===null||typeof full!=='object'||full.a===undefined){
       gone=true;
       if(S.leaving)return;
       toast('Partner left');
       localLeave(true);
-      if(!S.offline)F().remove(F().ref(db,'userPairs/'+S.me.uid)).catch(()=>{});
+      if(!S.offline)dbRemove('/userPairs/'+S.me.uid).catch(()=>{});
       return;
     }
-    S.pair=Object.assign({},S.pair,{[k]:s.val()});
+    S.pair=full;
     const p=S.pair;
     if(p.a&&p.b&&p.phase&&p.round&&p.gameId&&p.seed!=null)handlePhase(Object.assign({},p));
   });
-  ['a','b','phase','round','gameId','seed','winner','rm'].forEach(k=>unsubs.push(onField(k)));
-  pairUnsub=()=>unsubs.forEach(u=>u());
 }
 function handlePhase(P){
   if(P.phase==='spin'&&currentRound!==P.round){
     currentRound=P.round;
     showSpin(P);
     if(isHost()){
-      setTimeout(()=>{F().update(F().ref(db,'pairs/'+S.pairId),{phase:'playing'}).catch(()=>{})},2500);
+      setTimeout(()=>{dbUpdate('/pairs/'+S.pairId,{phase:'playing'}).catch(()=>{})},2500);
     }
   }else if(P.phase==='playing'&&gameStartedFor!==P.round){
     gameStartedFor=P.round;
@@ -406,7 +487,8 @@ function handlePhase(P){
   }
   if(isHost()&&P.rm&&P.rm.a&&P.rm.b&&lastResetFor!==P.round){
     lastResetFor=P.round;
-    F().update(F().ref(db,'pairs/'+S.pairId),{phase:'spin',seed:(Math.random()*1e9)|0,gameId:randGame(),round:Date.now()+1,winner:null,rm:null}).then(()=>F().remove(F().ref(db,'pairs/'+S.pairId+'/moves'))).catch(()=>{});
+    dbUpdate('/pairs/'+S.pairId,{phase:'spin',seed:(Math.random()*1e9)|0,gameId:randGame(),round:Date.now()+1,winner:null,rm:null}).catch(()=>{});
+    dbRemove('/pairs/'+S.pairId+'/moves').catch(()=>{});
   }
 }
 let lastResetFor=null;
@@ -450,21 +532,18 @@ cv.addEventListener('pointermove',e=>{if(G&&G.pointer)G.pointer('move',...Object
 cv.addEventListener('pointerup',e=>{if(G&&G.pointer)G.pointer('up',...Object.values(ptrPos(e)))});
 
 function sendMove(o,throttleKey,gap){
-  if(!movesRef||S.offline)return;
+  if(!S.pairId||S.offline)return;
   const now=performance.now();
   if(throttleKey){
     G._th=G._th||{};
     if(now-(G._th[throttleKey]||0)<(gap||60))return;
     G._th[throttleKey]=now;
   }
-  F().push(movesRef,{f:S.me.uid,o,t:Date.now()}).catch(()=>{});
+  dbPush('/pairs/'+S.pairId+'/moves',{f:S.me.uid,o,t:Date.now()}).catch(()=>{});
 }
 function claimWin(side){
-  if(!S.pairId)return;
-  F().runTransaction(F().ref(db,'pairs/'+S.pairId),P=>{
-    if(!P||P.phase==='done')return undefined;
-    return {...P,phase:'done',winner:side};
-  }).catch(()=>{});
+  if(!S.pairId||S.offline)return;
+  rpc('claimWin',{pid:S.pairId,side}).catch(()=>{}); // once-only via worker CAS
 }
 function startGame(P){
   stopGameLoop();
@@ -504,7 +583,7 @@ function startGame(P){
   };
   rafId=requestAnimationFrame(loop);
   if(movesUnsub)movesUnsub();
-  movesUnsub=F().onChildAdded(movesRef,s=>{
+  movesUnsub=watchChildren('/pairs/'+S.pairId+'/moves',s=>{
     const d=s.val();if(!G||!d||d.f===S.me.uid)return;
     if(d.o.t==='w')claimWin(mySide()==='a'?'b':'a');
     else if(d.o.t==='l')claimWin(mySide());
@@ -517,8 +596,11 @@ let movesUnsub=null;
 function watchOppPresence(){
   if(oppUnsub){oppUnsub();oppUnsub=null}
   const fu=oppUid();if(!fu||S.offline)return;
-  oppUnsub=F().onValue(F().ref(db,'users/'+fu),v=>{
-    if(!v.exists()&&G&&!G.dead&&S.pair&&S.pair.phase!=='done'){
+  // Rows are no longer removed on disconnect (no REST onDisconnect), so detect
+  // a crashed partner by their heartbeat going stale (15s heartbeat, 20s bar).
+  oppUnsub=watch('/users/'+fu,v=>{
+    const stale=v===null||Date.now()-((v&&v.updatedAt)||0)>20000;
+    if(stale&&G&&!G.dead&&S.pair&&S.pair.phase!=='done'){
       setTimeout(()=>{if(G&&!G.dead&&S.pair&&S.pair.phase!=='done'){claimWin(mySide());toast('Partner disconnected — you win!')}},3500);
     }
   });
@@ -545,29 +627,20 @@ function localLeave(silent){
   if(pairUnsub){pairUnsub();pairUnsub=null}
   document.querySelectorAll('.modalBack').forEach(b=>b.remove());
   if(!silent&&keep&&db&&!S.offline){
-    const {ref,remove}=F();
-    remove(ref(db,'userPairs/'+S.me.uid)).catch(()=>{});
+    dbRemove('/userPairs/'+S.me.uid).catch(()=>{});
   }
   setStatus('free');
   renderLobby();
   show('scr-lobby');
 }
-function leavePair(){
+async function leavePair(){
   if(S.offline||!S.pairId){localLeave();return}
-  const {ref,runTransaction,remove}=F();
   S.leaving=true;
-  runTransaction(ref(db,'pairs/'+S.pairId),P=>{
-    if(!P)return P;
-    const meHost=mySide()==='a';
-    P[meHost?'ca':'cb']=true;
-    if(meHost?P.cb:P.ca)return null;
-    return P;
-  }).then(()=>{
-    remove(ref(db,'userPairs/'+S.me.uid));
-    setStatus('free');
-    localLeave(true);
-    show('scr-lobby');
-  }).catch(()=>{S.leaving=false;localLeave()});
+  try{
+    await rpc('leave',{pid:S.pairId,side:mySide()}); // sets ca/cb, deletes pair when both acked
+  }catch(e){S.leaving=false;localLeave();return}
+  dbRemove('/userPairs/'+S.me.uid).catch(()=>{});
+  localLeave(true);
 }
 function resolveResult(P){
   if(S.appliedRound===P.round)return;
@@ -600,7 +673,7 @@ $('#rematchBtn').onclick=()=>{
   rematchVoted=true;markVoted();
   if(S.offline){toast('Configure Firebase for multiplayer');return}
   const side=mySide();
-  F().update(F().ref(db,'pairs/'+S.pairId),{['rm/'+side]:true}).catch(()=>{});
+  dbUpdate('/pairs/'+S.pairId,{['rm/'+side]:true}).catch(()=>{});
   $('#resWait').textContent='Waiting for partner to accept rematch...';
 };
 
@@ -1141,9 +1214,11 @@ function refreshPrev(){$('#avPrev').innerHTML=avatarSVG(AV,150)}
 addEventListener('beforeunload',()=>{
   if(S.pairId&&!S.offline&&db){
     try{
-      const {ref,runTransaction,remove}=window.__dbm;
-      remove(ref(db,'userPairs/'+S.me.uid));
-      if(G&&S.pair&&S.pair.phase!=='done')runTransaction(ref(db,'pairs/'+S.pairId),P=>P?{...P,phase:'done',winner:mySide()==='a'?'b':'a'}:undefined);
+      // fetch dies on unload; sendBeacon is fire-and-forget.
+      const beacon=(name,body)=>navigator.sendBeacon(`${WORKER_URL}/rpc/${name}`,
+        new Blob([JSON.stringify({auth:idToken,...body})],{type:'application/json'}));
+      beacon('leave',{pid:S.pairId,side:mySide()});
+      if(G&&S.pair&&S.pair.phase!=='done')beacon('claimWin',{pid:S.pairId,side:mySide()==='a'?'b':'a'});
     }catch(e){}
   }
 });
